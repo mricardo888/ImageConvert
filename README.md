@@ -30,7 +30,7 @@ Explore the complete documentation and examples here:
 pip install imageconvert
 ```
 
-*Note: This automatically installs necessary dependencies like `pillow-heif` (for AVIF/HEIC) and `pymupdf` (for PDF).*
+*Note: Core install includes only 3 zero-subdependency wheels: `Pillow` (including native AVIF), `pillow-heif` (for HEIC/HEIF), and `pypdfium2` (for PDF rendering; Image-to-PDF uses a built-in pure-Python streaming PDF writer). For camera `.raw` support, install `pip install "imageconvert[raw]"`.*
 
 ## 🚀 Quick Start
 
@@ -86,8 +86,6 @@ for out_path in results:
 
 `skip_existing` now compares modification times, so edited sources are re-converted even if an older output file exists.
 
-```
-
 ### 4. Extracting Metadata
 
 Get technical details, including GPS coordinates and PDF info.
@@ -115,7 +113,7 @@ if 'gps' in info:
 | **AVIF** | `.avif` | ✅ | ✅ | Next-gen compression |
 | **TIFF** | `.tiff`, `.tif` | ✅ | ✅ | High quality archival |
 | **PDF** | `.pdf` | ✅ | ✅ | Multi-page support |
-| **RAW** | `.raw` | ✅ | ❌ | Read-only |
+| **RAW** | `.raw` | ✅ | ❌ | Read-only (optional: `imageconvert[raw]`) |
 | **BMP** | `.bmp` | ✅ | ✅ | Basic bitmap |
 
 ## 🤝 Contributing

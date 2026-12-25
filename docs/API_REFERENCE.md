@@ -9,8 +9,8 @@ The main class for converting images between different formats while preserving 
 
 ### Constants
 
-* **SUPPORTED_EXTENSIONS**: `['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp', '.heif', '.heic', '.svg', '.raw', '.avif', '.jfif', '.pdf']`
-* **EXIF_SUPPORTED_FORMATS**: `['.jpg', '.jpeg', '.tiff', '.tif', '.webp', '.jfif']`
+* **SUPPORTED_EXTENSIONS**: `['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp', '.heif', '.heic', '.raw', '.avif', '.jfif', '.pdf']`
+* **EXIF_SUPPORTED_FORMATS**: `['.jpg', '.jpeg', '.jfif', '.png', '.tiff', '.tif', '.webp', '.avif', '.heif', '.heic']`
 
 ---
 
@@ -48,7 +48,7 @@ ImageConvert.convert(
 
 * `FileNotFoundError`: If input does not exist.
 * `ValueError`: If formats are unsupported.
-* `RuntimeError`: If AVIF/HEIC dependencies are missing.
+* `RuntimeError`: If optional format dependencies (e.g., `imageconvert[raw]`, `pillow-heif`, `pypdfium2`) are missing.
 
 ---
 
@@ -60,13 +60,16 @@ Recursively converts images in a directory.
 ImageConvert.batch_convert(
     input_dir: Union[str, Path],
     output_dir: Union[str, Path],
-    output_format: str = None,
+    output_format: Optional[str] = None,
     recursive: bool = False,
     quality: int = 95,
     preserve_metadata: bool = True,
     preserve_timestamps: bool = True,
-    skip_existing: bool = True
-) -> List[str]
+    skip_existing: bool = True,
+    workers: int = 1,
+    stream: bool = False,
+    progress_callback: Optional[Callable[[Path, Path, Optional[Exception]], None]] = None
+) -> Union[List[str], Generator[str, None, None]]
 
 ```
 
@@ -74,14 +77,17 @@ ImageConvert.batch_convert(
 
 * `input_dir`: Source directory.
 * `output_dir`: Destination directory.
-* `output_format`: Target extension (e.g., `.webp`). If `None`, keeps original.
+* `output_format`: Target extension (e.g., `.webp` or `webp`). If `None`, keeps original.
 * `recursive`: Process subdirectories. Default: `False`.
 * `quality`: Image quality (1-100). Default: `95`.
-* `skip_existing`: Skip files if they already exist in output. Default: `True`.
+* `skip_existing`: Skip files if an up-to-date output already exists. Default: `True`.
+* `workers`: Number of parallel worker threads. Default: `1` (sequential).
+* `stream`: If `True`, yields each converted file path as it completes. Default: `False`.
+* `progress_callback`: Optional callback invoked as `progress_callback(input_path, output_path, error)`.
 
 **Returns:**
 
-* `List[str]`: List of paths to successfully converted files.
+* `Union[List[str], Generator[str, None, None]]`: List of paths to successfully converted files, or a generator when `stream=True`.
 
 ---
 

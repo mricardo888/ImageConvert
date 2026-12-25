@@ -9,240 +9,991 @@ Supported formats:
 - BMP (.bmp)
 - TIFF (.tiff, .tif)
 - WebP (.webp)
-- RAW (.raw)
+- RAW (.raw) [optional: imageconvert[raw]]
 - HEIF/HEIC (.heif, .heic)
 - AVIF (.avif)
-- PDF (.pdf)
+- PDF (.pdf) [pure-Python streaming writer; pypdfium2 reader/renderer]
 
 Features:
-- Preserves EXIF and other metadata during conversion
+- Preserves EXIF, ICC color profiles, DPI, and other metadata during conversion
 - Maintains file creation and modification timestamps
-- Supports batch processing and directory recursion
-- Extracts metadata including EXIF, camera info, and GPS
-- PDF support for both reading and writing images
+- Supports bounded-memory streaming batch processing and directory recursion
+- Extracts metadata including EXIF, camera info, GPS, and PDF metadata
+- PDF support for both reading and writing images without intermediate disk files
 
 Usage examples:
 
     from imageconvert import ImageConvert
-
 """
 
+from __future__ import annotations
+
+import ctypes
 import io
+import math
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import tempfile
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from fractions import Fraction
 from pathlib import Path
-from typing import Optional, Union, List, Dict, Any, Tuple, Iterable, Generator, Callable
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple, Union
 
-import fitz
-import piexif
-import pillow_heif
-import rawpy
-from PIL import Image
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.utils import ImageReader
-from reportlab.pdfgen import canvas
+from PIL import ExifTags, Image, ImageOps, features
 
-try:
+if ".jfif" not in Image.registered_extensions():
     try:
-        pillow_heif.register_heif_opener()
+        Image.register_extension("JPEG", ".jfif")
     except Exception:
         pass
 
+_PDFIUM_LOCK = threading.Lock()
+_INIT_LOCK = threading.Lock()
+_heif_registered: Optional[bool] = None
+_avif_registered: Optional[bool] = None
+
+_EXT_TO_FORMAT: Dict[str, str] = {
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".jfif": "JPEG",
+    ".png": "PNG",
+    ".bmp": "BMP",
+    ".tiff": "TIFF",
+    ".tif": "TIFF",
+    ".webp": "WEBP",
+    ".avif": "AVIF",
+    ".heif": "HEIF",
+    ".heic": "HEIF",
+}
+
+_PAGE_SIZES: Dict[str, Tuple[int, int]] = {
+    "a4": (595, 842),
+    "letter": (612, 792),
+    "legal": (612, 1008),
+    "a3": (842, 1191),
+    "a5": (420, 595),
+}
+
+_PDF_INFO_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("title", "Title"),
+    ("author", "Author"),
+    ("subject", "Subject"),
+    ("keywords", "Keywords"),
+    ("creator", "Creator"),
+    ("producer", "Producer"),
+)
+
+_RASTER_EXTENSIONS = frozenset(_EXT_TO_FORMAT.keys())
+_JPEG_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jfif"})
+_HEIF_EXTENSIONS = frozenset({".heif", ".heic"})
+_METADATA_EXCLUDE_KEYS = frozenset({
+    "exif",
+    "exif_bytes",
+    "file_timestamps",
+    "raw_metadata",
+    "pdf_info",
+    "icc_profile",
+    "dpi",
+})
+_STRIP_INFO_KEYS = ("exif", "icc_profile", "xmp", "XML:com.adobe.xmp", "photoshop")
+_EXIF_POINTER_TAGS = frozenset({
+    ExifTags.IFD.Exif,
+    ExifTags.IFD.GPSInfo,
+    ExifTags.IFD.Interop,
+})
+_CAMERA_MARKER_TAGS = frozenset({
+    ExifTags.Base.Make,
+    ExifTags.Base.Model,
+    ExifTags.Base.Artist,
+    ExifTags.Base.DocumentName,
+    ExifTags.Base.Copyright,
+    ExifTags.Base.DateTime,
+})
+_DPI_SUPPORTED_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jfif", ".png", ".tiff", ".tif"})
+_ICC_SUPPORTED_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".jfif", ".png", ".webp", ".tiff", ".tif", ".avif", ".heif", ".heic"
+})
+
+
+def _get_pdfium() -> Any:
     try:
-        pillow_heif.register_avif_opener()
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+        return pdfium
+    except ImportError:
+        return None
+
+
+def _require_pdfium() -> Any:
+    pdfium = _get_pdfium()
+    if pdfium is None:
+        raise RuntimeError(
+            "PDF reading requires 'pypdfium2'. Install with: pip install pypdfium2"
+        )
+    return pdfium
+
+
+def _ensure_heif_registered() -> bool:
+    global _heif_registered
+    if _heif_registered is not None:
+        return _heif_registered
+    with _INIT_LOCK:
+        if _heif_registered is not None:
+            return _heif_registered
+        try:
+            import pillow_heif  # type: ignore[import-not-found]
+            pillow_heif.register_heif_opener()
+            _heif_registered = True
+        except Exception:
+            _heif_registered = False
+        return _heif_registered
+
+
+def _has_avif_support() -> bool:
+    global _avif_registered
+    if features.check("avif"):
+        return True
+    if _avif_registered is not None:
+        return _avif_registered
+    with _INIT_LOCK:
+        if _avif_registered is not None:
+            return _avif_registered
+        try:
+            import pillow_heif  # type: ignore[import-not-found]
+            if hasattr(pillow_heif, "register_avif_opener"):
+                pillow_heif.register_avif_opener()
+            else:
+                pillow_heif.register_heif_opener()
+            _avif_registered = "AVIF" in Image.SAVE or "AVIF" in Image.OPEN
+        except Exception:
+            _avif_registered = False
+        return _avif_registered
+
+
+def _get_rawpy() -> Any:
+    try:
+        import rawpy  # type: ignore[import-not-found]
+        return rawpy
+    except ImportError:
+        return None
+
+
+def _require_rawpy() -> Any:
+    rawpy = _get_rawpy()
+    if rawpy is None:
+        raise RuntimeError(
+            "RAW format requires 'rawpy'. Install with: pip install imageconvert[raw]"
+        )
+    return rawpy
+
+
+def _set_windows_ctime(filepath: str, timestamp: float) -> None:
+    if os.name != "nt":
+        return
+    try:
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", ctypes.c_uint32),
+                ("dwHighDateTime", ctypes.c_uint32),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.SetFileTime.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_FILETIME),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        kernel32.SetFileTime.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        filetime_val = int(timestamp * 10_000_000) + 116444736000000000
+        ft = _FILETIME(
+            dwLowDateTime=filetime_val & 0xFFFFFFFF,
+            dwHighDateTime=(filetime_val >> 32) & 0xFFFFFFFF,
+        )
+
+        # FILE_WRITE_ATTRIBUTES = 0x0100, FILE_SHARE_READ|WRITE|DELETE = 0x07,
+        # OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+        handle = kernel32.CreateFileW(str(filepath), 0x0100, 0x07, None, 3, 0x02000000, None)
+        if handle in (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            return
+        try:
+            kernel32.SetFileTime(handle, ctypes.byref(ft), None, None)
+        finally:
+            kernel32.CloseHandle(handle)
+    except (AttributeError, OSError):
+        pass
+
+
+def _pdf_encode_str(val: str) -> bytes:
+    try:
+        raw = val.encode("ascii")
+        escaped = (
+            raw.replace(b"\\", b"\\\\")
+            .replace(b"(", b"\\(")
+            .replace(b")", b"\\)")
+            .replace(b"\r", b"\\r")
+            .replace(b"\n", b"\\n")
+        )
+        return b"(" + escaped + b")"
+    except UnicodeEncodeError:
+        utf16 = b"\xfe\xff" + val.encode("utf-16-be")
+        return b"<" + utf16.hex().encode("ascii") + b">"
+
+
+class _StreamingPdfWriter:
+    """Pure-Python O(1)-memory streaming PDF 1.4 writer for JPEG XObject pages."""
+
+    def __init__(self, fp: io.BufferedWriter) -> None:
+        self._fp = fp
+        self._pages_id = 1
+        self._next_id = 2
+        self._offsets: Dict[int, int] = {}
+        self._page_ids: List[int] = []
+        self._fp.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+
+    def _write_obj(self, obj_id: int, body: bytes) -> None:
+        self._offsets[obj_id] = self._fp.tell()
+        self._fp.write(f"{obj_id} 0 obj\n".encode("ascii"))
+        self._fp.write(body)
+        self._fp.write(b"\nendobj\n")
+
+    def _add_obj(self, body: bytes) -> int:
+        obj_id = self._next_id
+        self._next_id += 1
+        self._write_obj(obj_id, body)
+        return obj_id
+
+    def add_page(
+        self,
+        page_w: float,
+        page_h: float,
+        x0: float,
+        y0: float,
+        draw_w: float,
+        draw_h: float,
+        img_w: int,
+        img_h: int,
+        color_space: str,
+        jpeg_bytes: bytes,
+    ) -> None:
+        im_id = self._next_id
+        self._next_id += 1
+        self._offsets[im_id] = self._fp.tell()
+        self._fp.write(
+            (
+                f"{im_id} 0 obj\n"
+                f"<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
+                f"/ColorSpace /{color_space} /BitsPerComponent 8 /Filter /DCTDecode "
+                f"/Length {len(jpeg_bytes)} >>\nstream\n"
+            ).encode("ascii")
+        )
+        self._fp.write(jpeg_bytes)
+        self._fp.write(b"\nendstream\nendobj\n")
+
+        content = (
+            f"q 0 0 {page_w:.4f} {page_h:.4f} re W n "
+            f"{draw_w:.4f} 0 0 {draw_h:.4f} {x0:.4f} {y0:.4f} cm /Im0 Do Q"
+        ).encode("ascii")
+        c_id = self._add_obj(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream"
+        )
+
+        page_body = (
+            f"<< /Type /Page /Parent {self._pages_id} 0 R "
+            f"/MediaBox [0 0 {page_w:.4f} {page_h:.4f}] "
+            f"/Resources << /XObject << /Im0 {im_id} 0 R >> >> "
+            f"/Contents {c_id} 0 R >>"
+        ).encode("ascii")
+        self._page_ids.append(self._add_obj(page_body))
+
+    def finalize(self, metadata: Optional[Dict[str, str]] = None) -> None:
+        kids = " ".join(f"{pid} 0 R" for pid in self._page_ids)
+        self._write_obj(
+            self._pages_id,
+            f"<< /Type /Pages /Kids [{kids}] /Count {len(self._page_ids)} >>".encode("ascii"),
+        )
+        catalog_id = self._add_obj(
+            f"<< /Type /Catalog /Pages {self._pages_id} 0 R >>".encode("ascii")
+        )
+
+        info_id: Optional[int] = None
+        if metadata:
+            entries: List[bytes] = []
+            for key, pdf_key in _PDF_INFO_KEYS:
+                val = metadata.get(key)
+                if val:
+                    entries.append(f"/{pdf_key} ".encode("ascii") + _pdf_encode_str(str(val)))
+            if entries:
+                info_id = self._add_obj(b"<< " + b" ".join(entries) + b" >>")
+
+        total = self._next_id - 1
+        xref_pos = self._fp.tell()
+        self._fp.write(f"xref\n0 {total + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for obj_id in range(1, total + 1):
+            self._fp.write(f"{self._offsets[obj_id]:010d} 00000 n \n".encode("ascii"))
+
+        trailer = f"trailer\n<< /Size {total + 1} /Root {catalog_id} 0 R"
+        if info_id is not None:
+            trailer += f" /Info {info_id} 0 R"
+        trailer += f" >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        self._fp.write(trailer.encode("ascii"))
+
+
+def _decode_exif_str(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace").strip("\x00 ")
+    return str(value).strip("\x00 ")
+
+
+def _parse_rational(value: Any) -> Optional[Tuple[int, int]]:
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        num, den = value
+        if den == 0:
+            return None
+        try:
+            if not (math.isfinite(num) and math.isfinite(den)):
+                return None
+            return int(num), int(den)
+        except (TypeError, ValueError):
+            return None
+    if hasattr(value, "numerator") and hasattr(value, "denominator"):
+        try:
+            num, den = value.numerator, value.denominator
+            if den == 0:
+                return None
+            return int(num), int(den)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
+        frac = Fraction(value).limit_denominator()
+        return frac.numerator, frac.denominator
+    return None
+
+
+def _rational_to_float(value: Any) -> Optional[float]:
+    parsed = _parse_rational(value)
+    if parsed is None:
+        return None
+    num, den = parsed
+    return num / den
+
+
+def _parse_altitude_ref(value: Any) -> int:
+    if isinstance(value, (bytes, bytearray)):
+        return value[0] if len(value) > 0 else 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return 1 if value.strip("\x00 ") == "1" else 0
+    return 0
+
+
+def _dms_to_decimal(dms: Any, ref: str, neg_ref: str) -> Optional[float]:
+    if not isinstance(dms, (tuple, list)) or len(dms) != 3:
+        return None
+    deg = _rational_to_float(dms[0])
+    minutes = _rational_to_float(dms[1])
+    sec = _rational_to_float(dms[2])
+    if deg is None or minutes is None or sec is None:
+        return None
+    value = deg + minutes / 60.0 + sec / 3600.0
+    if ref == neg_ref:
+        value = -value
+    return value
+
+
+def _extract_exif_dict(exif: Image.Exif) -> Dict[str, Dict[int, Any]]:
+    result: Dict[str, Dict[int, Any]] = {}
+    zeroth = {k: v for k, v in exif.items() if k not in _EXIF_POINTER_TAGS}
+    if zeroth:
+        result["0th"] = zeroth
+    try:
+        exif_ifd = dict(exif.get_ifd(ExifTags.IFD.Exif))
+        if exif_ifd:
+            result["Exif"] = exif_ifd
+    except Exception:
+        pass
+    try:
+        gps_ifd = dict(exif.get_ifd(ExifTags.IFD.GPSInfo))
+        if gps_ifd:
+            result["GPS"] = gps_ifd
+    except Exception:
+        pass
+    return result
+
+
+def _extract_doc_pdf_meta(exif_dict: Dict[str, Dict[int, Any]]) -> Dict[str, str]:
+    zeroth = exif_dict.get("0th", {})
+    pdf_meta: Dict[str, str] = {}
+    if ExifTags.Base.DocumentName in zeroth:
+        pdf_meta["title"] = _decode_exif_str(zeroth[ExifTags.Base.DocumentName])
+    if ExifTags.Base.Artist in zeroth:
+        pdf_meta["author"] = _decode_exif_str(zeroth[ExifTags.Base.Artist])
+    return pdf_meta
+
+
+def _exif_has_sub_ifds(exif_bytes: bytes) -> bool:
+    try:
+        exif = Image.Exif()
+        exif.load(exif_bytes)
+        return bool(
+            exif.get_ifd(ExifTags.IFD.Exif)
+            or exif.get_ifd(ExifTags.IFD.GPSInfo)
+            or exif.get_ifd(ExifTags.IFD.Interop)
+        )
+    except Exception:
+        return False
+
+
+def _exif_bytes_from_metadata(metadata: Dict[str, Any]) -> Optional[bytes]:
+    raw_bytes = metadata.get("exif_bytes")
+    if isinstance(raw_bytes, bytes) and raw_bytes:
+        return raw_bytes
+
+    exif_val = metadata.get("exif")
+    if isinstance(exif_val, bytes) and exif_val:
+        return exif_val
+    if isinstance(exif_val, Image.Exif):
+        b = exif_val.tobytes()
+        return b if b else None
+    if isinstance(exif_val, dict):
+        exif_obj = Image.Exif()
+        for k, v in exif_val.get("0th", {}).items():
+            if k not in _EXIF_POINTER_TAGS:
+                exif_obj[k] = v
+        if exif_val.get("Exif"):
+            exif_obj[ExifTags.IFD.Exif] = dict(exif_val["Exif"])
+        if exif_val.get("GPS"):
+            exif_obj[ExifTags.IFD.GPSInfo] = dict(exif_val["GPS"])
+        b = exif_obj.tobytes()
+        return b if b else None
+    return None
+
+
+def _is_valid_dpi(dpi: Any) -> bool:
+    if not isinstance(dpi, (tuple, list)) or len(dpi) != 2:
+        return False
+    try:
+        x, y = float(dpi[0]), float(dpi[1])
+        return math.isfinite(x) and math.isfinite(y) and x > 0 and y > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _prepare_rgb(image: Image.Image) -> Image.Image:
+    if image.mode == "RGB":
+        return image
+    if image.mode in ("RGBA", "LA", "PA") or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba)
+        return bg
+    if image.mode in ("I;16", "I;16L", "I;16B", "I"):
+        extrema = image.getextrema()
+        if isinstance(extrema, (tuple, list)) and len(extrema) == 2 and extrema[1] > 255:
+            return image.point(lambda x: x * (1.0 / 256.0)).convert("L").convert("RGB")
+        return image.convert("L").convert("RGB")
+    return image.convert("RGB")
+
+
+def _strip_metadata_from_image(image: Image.Image) -> None:
+    for key in _STRIP_INFO_KEYS:
+        image.info.pop(key, None)
+
+
+def _exif_transpose_safe(image: Image.Image, metadata: Dict[str, Any]) -> Image.Image:
+    try:
+        exif_bytes = metadata.get("exif_bytes")
+        if exif_bytes and "exif" not in image.info:
+            image.info["exif"] = exif_bytes
+        transposed = ImageOps.exif_transpose(image)
+        return transposed if transposed is not None else image
+    except Exception:
+        return image
+
+
+def _compute_pdf_image_rect(
+    img_w: int, img_h: int, page_w: float, page_h: float, fit_method: str
+) -> Tuple[float, float, float, float]:
+    if img_w <= 0 or img_h <= 0:
+        raise ValueError(f"Invalid image dimensions: {img_w}x{img_h}")
+    method = fit_method.lower()
+    if method == "contain":
+        scale = min(page_w / img_w, page_h / img_h)
+        new_w, new_h = img_w * scale, img_h * scale
+        x0 = (page_w - new_w) / 2.0
+        y0 = (page_h - new_h) / 2.0
+    elif method == "cover":
+        scale = max(page_w / img_w, page_h / img_h)
+        new_w, new_h = img_w * scale, img_h * scale
+        x0 = (page_w - new_w) / 2.0
+        y0 = (page_h - new_h) / 2.0
+    elif method == "stretch":
+        x0, y0, new_w, new_h = 0.0, 0.0, page_w, page_h
+    else:
+        raise ValueError(
+            f"Unsupported fit_method: {fit_method!r}. Expected 'contain', 'cover', or 'stretch'."
+        )
+    return x0, y0, x0 + new_w, y0 + new_h
+
+
+def _normalize_pdf_metadata(raw_meta: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    raw_meta = raw_meta or {}
+    return {
+        "title": raw_meta.get("Title") or raw_meta.get("title") or "",
+        "author": raw_meta.get("Author") or raw_meta.get("author") or "",
+        "subject": raw_meta.get("Subject") or raw_meta.get("subject") or "",
+        "keywords": raw_meta.get("Keywords") or raw_meta.get("keywords") or "",
+        "creator": raw_meta.get("Creator") or raw_meta.get("creator") or "",
+        "producer": raw_meta.get("Producer") or raw_meta.get("producer") or "",
+    }
+
+
+def _render_pdfium_page(
+    page: Any, scale_x: float, scale_y: Optional[float] = None
+) -> Image.Image:
+    """Render a pypdfium2 page into an owned RGB PIL.Image (caller holds _PDFIUM_LOCK)."""
+    bitmap = page.render(scale=scale_x)
+    try:
+        pil_view = bitmap.to_pil()
+        image = pil_view.copy() if pil_view.mode == "RGB" else pil_view.convert("RGB")
+    finally:
+        bitmap.close()
+    if scale_y is not None and abs(scale_x - scale_y) > 1e-3:
+        new_h = max(1, round(image.height * scale_y / scale_x))
+        image = image.resize((image.width, new_h), Image.Resampling.BILINEAR)
+    return image
+
+
+def _save_raster_image(
+    image: Image.Image,
+    output_path: str,
+    output_ext: str,
+    save_options: Dict[str, Any],
+) -> None:
+    image_format = _EXT_TO_FORMAT[output_ext]
+    if output_ext in (".tiff", ".tif"):
+        exif_bytes = save_options.get("exif")
+        if exif_bytes and _exif_has_sub_ifds(exif_bytes):
+            save_options.pop("compression", None)
+        try:
+            image.save(output_path, format=image_format, **save_options)
+            return
+        except RuntimeError:
+            if "compression" not in save_options:
+                raise
+            retry_opts = dict(save_options)
+            retry_opts.pop("compression", None)
+            image.save(output_path, format=image_format, **retry_opts)
+            return
+
+    if output_ext in _HEIF_EXTENSIONS:
+        if not _ensure_heif_registered():
+            raise RuntimeError(
+                "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+            )
+    elif output_ext == ".avif" and not _has_avif_support():
+        raise RuntimeError(
+            "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+        )
+
+    image.save(output_path, format=image_format, **save_options)
+
+
+def _extract_camera_and_gps(
+    exif_data: Dict[str, Dict[int, Any]]
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, float]]]:
+    camera: Optional[Dict[str, Any]] = None
+    zeroth = exif_data.get("0th", {})
+    exif_ifd = exif_data.get("Exif", {})
+
+    make_raw = zeroth.get(ExifTags.Base.Make)
+    model_raw = zeroth.get(ExifTags.Base.Model)
+    exposure_settings: Dict[str, Any] = {}
+
+    if ExifTags.Base.ExposureTime in exif_ifd:
+        parsed_exp = _parse_rational(exif_ifd[ExifTags.Base.ExposureTime])
+        if parsed_exp is not None:
+            exposure_settings["exposure_time"] = f"{parsed_exp[0]}/{parsed_exp[1]}s"
+
+    if ExifTags.Base.FNumber in exif_ifd:
+        f_num = _rational_to_float(exif_ifd[ExifTags.Base.FNumber])
+        if f_num is not None:
+            exposure_settings["f_number"] = f"f/{f_num:.1f}"
+
+    if ExifTags.Base.ISOSpeedRatings in exif_ifd:
+        exposure_settings["iso"] = exif_ifd[ExifTags.Base.ISOSpeedRatings]
+
+    if make_raw is not None or model_raw is not None or exposure_settings:
+        camera = {}
+        if make_raw is not None:
+            camera["make"] = _decode_exif_str(make_raw)
+        if model_raw is not None:
+            camera["model"] = _decode_exif_str(model_raw)
+        if exposure_settings:
+            camera["exposure"] = exposure_settings
+
+    gps_info: Dict[str, float] = {}
+    gps_data = exif_data.get("GPS", {})
+    if gps_data:
+        if ExifTags.GPS.GPSLatitudeRef in gps_data and ExifTags.GPS.GPSLatitude in gps_data:
+            lat_ref = _decode_exif_str(gps_data[ExifTags.GPS.GPSLatitudeRef]).upper()
+            lat_val = _dms_to_decimal(gps_data[ExifTags.GPS.GPSLatitude], lat_ref, "S")
+            if lat_val is not None:
+                gps_info["latitude"] = lat_val
+
+        if ExifTags.GPS.GPSLongitudeRef in gps_data and ExifTags.GPS.GPSLongitude in gps_data:
+            lon_ref = _decode_exif_str(gps_data[ExifTags.GPS.GPSLongitudeRef]).upper()
+            lon_val = _dms_to_decimal(gps_data[ExifTags.GPS.GPSLongitude], lon_ref, "W")
+            if lon_val is not None:
+                gps_info["longitude"] = lon_val
+
+        if ExifTags.GPS.GPSAltitude in gps_data:
+            alt_val = _rational_to_float(gps_data[ExifTags.GPS.GPSAltitude])
+            if alt_val is not None:
+                if _parse_altitude_ref(gps_data.get(ExifTags.GPS.GPSAltitudeRef, 0)) == 1:
+                    alt_val = -alt_val
+                gps_info["altitude"] = alt_val
+
+    return camera, (gps_info if gps_info else None)
+
+
+def _has_camera_or_exif_tags(exif_obj: Image.Exif) -> bool:
+    try:
+        if exif_obj.get_ifd(ExifTags.IFD.Exif) or exif_obj.get_ifd(ExifTags.IFD.GPSInfo):
+            return True
+    except Exception:
+        pass
+    return any(tag in exif_obj for tag in _CAMERA_MARKER_TAGS)
+
+
+def _read_exif_from_image(
+    img: Image.Image, *, parse_exif: bool = True
+) -> Tuple[Optional[bytes], Dict[str, Dict[int, Any]]]:
+    exif_bytes = img.info.get("exif")
+
+    if not parse_exif:
+        if isinstance(exif_bytes, bytes) and exif_bytes:
+            return exif_bytes, {}
+        if img.format == "TIFF":
+            try:
+                exif_obj = img.getexif()
+                if len(exif_obj) > 0 and _has_camera_or_exif_tags(exif_obj):
+                    serialized = exif_obj.tobytes()
+                    if serialized:
+                        return serialized, {}
+            except Exception:
+                pass
+        return None, {}
+
+    exif_dict: Dict[str, Dict[int, Any]] = {}
+    if isinstance(exif_bytes, bytes) and exif_bytes:
+        try:
+            exif_obj = Image.Exif()
+            exif_obj.load(exif_bytes)
+            exif_dict = _extract_exif_dict(exif_obj)
+            return exif_bytes, exif_dict
+        except Exception:
+            pass
+
+    try:
+        exif_obj = img.getexif()
+        if len(exif_obj) > 0:
+            exif_dict = _extract_exif_dict(exif_obj)
+            # Only synthesize raw bytes if exif_obj carries camera/EXIF data rather
+            # than bare TIFF image geometry tags (which Pillow populates for every TIFF).
+            if exif_bytes is None and (
+                "Exif" in exif_dict
+                or "GPS" in exif_dict
+                or any(tag in exif_dict.get("0th", {}) for tag in _CAMERA_MARKER_TAGS)
+            ):
+                serialized = exif_obj.tobytes()
+                if serialized:
+                    exif_bytes = serialized
     except Exception:
         pass
 
-    try:
-        Image.register_mime("AVIF", "image/avif")
-        Image.register_extension(".avif", "AVIF")
-        Image.register_mime("HEIF", "image/heif")
-        Image.register_extension(".heif", "HEIF")
-        Image.register_extension(".heic", "HEIF")
-    except Exception:
-        pass
+    return (exif_bytes if isinstance(exif_bytes, bytes) and exif_bytes else None), exif_dict
 
-    has_avif_support = True
-except ImportError:
-    has_avif_support = False
 
-try:
-    Image.register_mime("JFIF", "image/jpeg")
-    Image.register_extension(".jfif", "JPEG")
-except Exception:
-    pass
-
-try:
-    from win32_setctime import setctime
-except ImportError:
-    def setctime(path, time):
-        pass
+def _raw_array_to_image(rgb: Any) -> Image.Image:
+    if hasattr(rgb, "shape") and hasattr(rgb, "tobytes"):
+        shape = rgb.shape
+        if len(shape) == 3 and shape[2] == 3:
+            return Image.frombytes("RGB", (int(shape[1]), int(shape[0])), rgb.tobytes())
+    return Image.fromarray(rgb)
 
 
 class ImageConvert:
     """
     A class for converting images between different formats while preserving metadata.
 
-    This class provides static methods for converting individual images, batch processing
+    This class provides static/class methods for converting individual images, batch processing
     directories, and extracting image metadata.
     """
 
     SUPPORTED_EXTENSIONS = [
         ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif",
         ".webp", ".heif", ".heic", ".raw", ".avif",
-        ".jfif", ".pdf"
+        ".jfif", ".pdf",
     ]
 
     EXIF_SUPPORTED_FORMATS = [
-        ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".jfif"
+        ".jpg", ".jpeg", ".jfif", ".png", ".tiff", ".tif",
+        ".webp", ".avif", ".heif", ".heic",
     ]
 
     @staticmethod
-    def get_extension(filename: str) -> str:
+    def get_extension(filename: Union[str, Path]) -> str:
         """
         Extract the file extension from a filename.
 
         Args:
-            filename (str): The path or filename to extract extension from.
+            filename (Union[str, Path]): The path or filename to extract extension from.
 
         Returns:
             str: The lowercase file extension including the dot (e.g., '.jpg').
         """
-        return os.path.splitext(filename)[1].lower()
+        return os.path.splitext(str(filename))[1].lower()
 
     @classmethod
-    def is_supported_format(cls, filename: str) -> bool:
+    def is_supported_format(cls, filename: Union[str, Path]) -> bool:
         """
-        Check if the file format is supported by the library.
+        Check if the file format is supported in the current environment.
 
         Args:
-            filename (str): The path or filename to check.
+            filename (Union[str, Path]): The path or filename to check.
 
         Returns:
             bool: True if the format is supported, False otherwise.
-
-        Note:
-            AVIF format requires the pillow-heif library to be properly installed.
         """
         ext = cls.get_extension(filename)
-        if ext == '.avif' and not has_avif_support:
+        if ext not in cls.SUPPORTED_EXTENSIONS:
             return False
-        return ext in cls.SUPPORTED_EXTENSIONS
+        if ext == ".avif":
+            return _has_avif_support()
+        if ext in _HEIF_EXTENSIONS:
+            return _ensure_heif_registered()
+        if ext == ".raw":
+            return _get_rawpy() is not None
+        return True
+
+    @staticmethod
+    def _read_timestamps(path: Union[str, Path]) -> Dict[str, Any]:
+        st = os.stat(path)
+        return {
+            "created": st.st_ctime,
+            "modified": st.st_mtime,
+            "accessed": st.st_atime,
+            "atime_ns": st.st_atime_ns,
+            "mtime_ns": st.st_mtime_ns,
+        }
 
     @classmethod
-    def _load_image(cls, input_path: Union[str, Path]) -> Tuple[Image.Image, Dict[str, Any]]:
+    def _prepare_pdf_jpeg_stream(
+        cls,
+        img_path: Union[str, Path],
+        quality: int,
+        *,
+        need_doc_exif: bool = False,
+        need_timestamps: bool = False,
+    ) -> Tuple[bytes, int, int, str, Dict[str, str], Optional[Dict[str, Any]]]:
+        """Prepare a JPEG byte stream (zero-decode fast-path when possible) for PDF embedding."""
+        path_obj = Path(img_path)
+        ext = cls.get_extension(path_obj)
+
+        if ext in _JPEG_EXTENSIONS and quality >= 95:
+            with Image.open(str(path_obj)) as probe:
+                probe_w, probe_h = probe.size
+                probe_mode = probe.mode
+                exif_obj = probe.getexif()
+                orient = exif_obj.get(ExifTags.Base.Orientation, 1)
+                doc_meta = (
+                    _extract_doc_pdf_meta(_extract_exif_dict(exif_obj)) if need_doc_exif else {}
+                )
+            if orient in (None, 1) and probe_mode in ("RGB", "L"):
+                timestamps = cls._read_timestamps(path_obj) if need_timestamps else None
+                color_space = "DeviceGray" if probe_mode == "L" else "DeviceRGB"
+                return path_obj.read_bytes(), probe_w, probe_h, color_space, doc_meta, timestamps
+
+        img, img_metadata = cls._load_image(path_obj, parse_exif=need_doc_exif)
+        img = _exif_transpose_safe(img, img_metadata)
+        if img.mode == "L":
+            target_img = img
+            color_space = "DeviceGray"
+        else:
+            target_img = _prepare_rgb(img)
+            color_space = "DeviceRGB"
+
+        buf = io.BytesIO()
+        target_img.save(buf, format="JPEG", quality=quality)
+        doc_meta = _extract_doc_pdf_meta(img_metadata.get("exif", {})) if need_doc_exif else {}
+        timestamps = img_metadata.get("file_timestamps") if need_timestamps else None
+        return buf.getvalue(), target_img.width, target_img.height, color_space, doc_meta, timestamps
+
+    @classmethod
+    def _load_image(
+        cls,
+        input_path: Union[str, Path],
+        dpi: Optional[Tuple[float, float]] = None,
+        *,
+        parse_exif: bool = True,
+    ) -> Tuple[Image.Image, Dict[str, Any]]:
         """
-        Internal method to load an image and its metadata.
+        Internal method to load an image and its metadata into memory.
 
-        Args:
-            input_path (Union[str, Path]): Path to the input image.
-
-        Returns:
-            Tuple[Image.Image, Dict[str, Any]]: Tuple containing the image object and metadata dictionary.
-
-        Raises:
-            ValueError: If the file format is not supported.
+        Input file handles are closed before returning (zero-copy), making in-place conversion safe.
         """
-        input_path = str(input_path)
-        ext = cls.get_extension(input_path)
-        metadata = {'file_timestamps': {
-            'created': os.path.getctime(input_path),
-            'modified': os.path.getmtime(input_path),
-            'accessed': os.path.getatime(input_path)
-        }}
+        input_str = str(input_path)
+        ext = cls.get_extension(input_str)
+        metadata: Dict[str, Any] = {
+            "file_timestamps": cls._read_timestamps(input_str),
+        }
 
-        if ext in ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp', '.heif', '.heic', '.avif', '.jfif']:
-            image = Image.open(input_path)
-            if ext in cls.EXIF_SUPPORTED_FORMATS or ext in ['.heif', '.heic', '.avif']:
-                try:
-                    exif_dict = piexif.load(image.info.get('exif', b''))
-                    metadata['exif'] = exif_dict
-                except Exception:
-                    pass
-            for key, value in image.info.items():
-                if key != 'exif':
+        if ext in _RASTER_EXTENSIONS:
+            if ext in _HEIF_EXTENSIONS:
+                if not _ensure_heif_registered():
+                    raise RuntimeError(
+                        "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+                    )
+            elif ext == ".avif" and not _has_avif_support():
+                raise RuntimeError(
+                    "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+                )
+
+            with open(input_str, "rb") as fp:
+                image = Image.open(fp)
+                image.load()
+                exif_bytes, exif_dict = _read_exif_from_image(image, parse_exif=parse_exif)
+                info = dict(image.info)
+
+            if exif_bytes:
+                metadata["exif_bytes"] = exif_bytes
+            if exif_dict:
+                metadata["exif"] = exif_dict
+            for key, value in info.items():
+                if key != "exif":
                     metadata[key] = value
             return image, metadata
 
-        elif ext == '.raw':
-            with rawpy.imread(input_path) as raw:
+        if ext == ".raw":
+            rawpy = _require_rawpy()
+            with rawpy.imread(input_str) as raw:
                 rgb = raw.postprocess()
                 try:
-                    if hasattr(raw, 'metadata') and raw.metadata is not None:
-                        metadata['raw_metadata'] = raw.metadata
+                    if hasattr(raw, "metadata") and raw.metadata is not None:
+                        metadata["raw_metadata"] = raw.metadata
                 except Exception:
                     pass
-            image = Image.fromarray(rgb)
+            return _raw_array_to_image(rgb), metadata
+
+        if ext == ".pdf":
+            pdfium = _require_pdfium()
+            with _PDFIUM_LOCK:
+                pdf_doc = pdfium.PdfDocument(input_str)
+                try:
+                    page_count = len(pdf_doc)
+                    if page_count == 0:
+                        raise ValueError(f"PDF file has no pages: {input_str}")
+
+                    norm_meta = _normalize_pdf_metadata(pdf_doc.get_metadata_dict())
+                    metadata["pdf_info"] = {
+                        "page_count": page_count,
+                        "title": norm_meta["title"],
+                        "author": norm_meta["author"],
+                        "subject": norm_meta["subject"],
+                        "keywords": norm_meta["keywords"],
+                    }
+
+                    page = pdf_doc[0]
+                    try:
+                        if dpi and _is_valid_dpi(dpi):
+                            scale_x = float(dpi[0]) / 72.0
+                            scale_y = float(dpi[1]) / 72.0
+                        else:
+                            scale_x = 2.0
+                            scale_y = None
+                        image = _render_pdfium_page(page, scale_x, scale_y)
+                    finally:
+                        page.close()
+                finally:
+                    pdf_doc.close()
             return image, metadata
 
-        elif ext == '.pdf':
-            pdf_document = fitz.open(input_path)
-            if len(pdf_document) > 0:
-                metadata['pdf_info'] = {
-                    'page_count': len(pdf_document),
-                    'title': pdf_document.metadata.get('title', ''),
-                    'author': pdf_document.metadata.get('author', ''),
-                    'subject': pdf_document.metadata.get('subject', ''),
-                    'keywords': pdf_document.metadata.get('keywords', '')
-                }
-
-                first_page = pdf_document.load_page(0)
-                pix = first_page.get_pixmap(alpha=False)
-                img_data = pix.tobytes("png")
-                image = Image.open(io.BytesIO(img_data))
-                pdf_document.close()
-                return image, metadata
-            else:
-                pdf_document.close()
-                raise ValueError(f"PDF file has no pages: {input_path}")
-
-        else:
-            raise ValueError(f"Unsupported file format: {ext}")
+        raise ValueError(f"Unsupported file format: {ext}")
 
     @staticmethod
-    def _apply_metadata(image: Image.Image, metadata: Dict[str, Any], output_ext: str) -> Tuple[
-        Image.Image, Dict[str, Any]]:
+    def _apply_metadata(
+        image: Image.Image, metadata: Dict[str, Any], output_ext: str
+    ) -> Tuple[Image.Image, Dict[str, Any]]:
         """
-        Internal method to apply metadata to an image.
-
-        Args:
-            image (Image.Image): The image object.
-            metadata (Dict[str, Any]): Metadata dictionary.
-            output_ext (str): The output file extension.
-
-        Returns:
-            Tuple[Image.Image, Dict[str, Any]]: Tuple containing the image with metadata and save options.
+        Internal method to apply metadata to an image and build Pillow save options.
         """
-        save_options = {}
-        if output_ext in ImageConvert.EXIF_SUPPORTED_FORMATS and 'exif' in metadata:
+        save_options: Dict[str, Any] = {}
+        ext = output_ext.lower()
+
+        if ext in ImageConvert.EXIF_SUPPORTED_FORMATS:
             try:
-                exif_bytes = piexif.dump(metadata['exif'])
-                save_options['exif'] = exif_bytes
+                exif_bytes = _exif_bytes_from_metadata(metadata)
+                if exif_bytes:
+                    save_options["exif"] = exif_bytes
             except Exception as e:
                 print(f"Warning: Could not apply EXIF data: {e}")
+
+        icc_profile = metadata.get("icc_profile")
+        if isinstance(icc_profile, bytes) and icc_profile and ext in _ICC_SUPPORTED_EXTENSIONS:
+            save_options["icc_profile"] = icc_profile
+
+        meta_dpi = metadata.get("dpi")
+        if ext in _DPI_SUPPORTED_EXTENSIONS and _is_valid_dpi(meta_dpi):
+            save_options["dpi"] = (float(meta_dpi[0]), float(meta_dpi[1]))
+
         for key, value in metadata.items():
-            if key not in ['exif', 'file_timestamps', 'raw_metadata', 'pdf_info']:
-                if isinstance(value, (str, int, float, bytes)):
-                    image.info[key] = value
+            if key not in _METADATA_EXCLUDE_KEYS and isinstance(value, (str, int, float, bytes)):
+                image.info[key] = value
         return image, save_options
 
     @staticmethod
-    def _apply_file_timestamps(output_path: str, timestamps: Dict[str, float]) -> None:
+    def _apply_file_timestamps(
+        output_path: Union[str, Path], timestamps: Dict[str, Any]
+    ) -> None:
         """
         Internal method to apply original timestamps to a file.
-
-        Args:
-            output_path (str): Path to the output file.
-            timestamps (Dict[str, float]): Dictionary containing timestamp information.
         """
-        os.utime(output_path, (timestamps['accessed'], timestamps['modified']))
-        if os.name == 'nt':
-            setctime(output_path, timestamps['created'])
+        out_str = str(output_path)
+        if "atime_ns" in timestamps and "mtime_ns" in timestamps:
+            os.utime(out_str, ns=(timestamps["atime_ns"], timestamps["mtime_ns"]))
+        else:
+            os.utime(out_str, (timestamps["accessed"], timestamps["modified"]))
+        if os.name == "nt" and "created" in timestamps:
+            _set_windows_ctime(out_str, timestamps["created"])
 
     @classmethod
-    def convert(cls, input_path: Union[str, Path], output_path: Union[str, Path], quality: int = 95,
-                dpi: Optional[tuple] = None, preserve_metadata: bool = True,
-                preserve_timestamps: bool = True) -> str:
+    def convert(
+        cls,
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+        quality: int = 95,
+        dpi: Optional[tuple] = None,
+        preserve_metadata: bool = True,
+        preserve_timestamps: bool = True,
+    ) -> str:
         """
         Convert an image from one format to another.
 
@@ -259,266 +1010,282 @@ class ImageConvert:
 
         Raises:
             FileNotFoundError: If the input file does not exist.
-            ValueError: If input or output format is not supported.
-            RuntimeError: If AVIF support is required but not available.
+            ValueError: If input/output format or quality is invalid.
+            RuntimeError: If an optional format backend is missing.
             NotImplementedError: If conversion to RAW is attempted.
-
-        Examples:
         """
-        input_path = str(input_path)
-        output_path = str(output_path)
+        if not (1 <= quality <= 100):
+            raise ValueError("quality must be between 1 and 100")
 
-        if not os.path.exists(input_path):
-            raise FileNotFoundError(f"Input file not found: {input_path}")
+        input_str = str(input_path)
+        output_str = str(output_path)
 
-        input_ext = cls.get_extension(input_path)
-        output_ext = cls.get_extension(output_path)
+        if not os.path.exists(input_str):
+            raise FileNotFoundError(f"Input file not found: {input_str}")
 
-        if (input_ext == '.avif' or output_ext == '.avif') and not has_avif_support:
-            raise RuntimeError("AVIF format requires 'pillow-heif'. Install with: pip install pillow-heif")
+        input_ext = cls.get_extension(input_str)
+        output_ext = cls.get_extension(output_str)
 
-        if not cls.is_supported_format(input_path):
+        if output_ext == ".raw":
+            raise NotImplementedError("Conversion to RAW is not supported")
+        if input_ext == ".raw" and _get_rawpy() is None:
+            raise RuntimeError(
+                "RAW format requires 'rawpy'. Install with: pip install imageconvert[raw]"
+            )
+        if (input_ext in _HEIF_EXTENSIONS or output_ext in _HEIF_EXTENSIONS) and not _ensure_heif_registered():
+            raise RuntimeError(
+                "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+            )
+        if (input_ext == ".avif" or output_ext == ".avif") and not _has_avif_support():
+            raise RuntimeError(
+                "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+            )
+        if input_ext == ".pdf" and _get_pdfium() is None:
+            raise RuntimeError(
+                "PDF reading requires 'pypdfium2'. Install with: pip install pypdfium2"
+            )
+
+        if not cls.is_supported_format(input_str):
             raise ValueError(f"Unsupported input format: {input_ext}")
-        if not cls.is_supported_format(output_path):
+        if not cls.is_supported_format(output_str):
             raise ValueError(f"Unsupported output format: {output_ext}")
 
-        if output_ext == '.pdf':
-            if input_ext == '.pdf':
-                doc = fitz.open(input_path)
-                doc.save(output_path, garbage=4, deflate=True)
-                doc.close()
-                if preserve_timestamps and os.path.exists(input_path):
-                    timestamps = {
-                        'created': os.path.getctime(input_path),
-                        'modified': os.path.getmtime(input_path),
-                        'accessed': os.path.getatime(input_path)
-                    }
-                    cls._apply_file_timestamps(output_path, timestamps)
-                return output_path
+        Path(output_str).parent.mkdir(parents=True, exist_ok=True)
 
-            else:
-                image, metadata = cls._load_image(input_path)
-
-                width, height = image.size
-                pdf_w, pdf_h = letter
-
-                c = canvas.Canvas(output_path, pagesize=(pdf_w, pdf_h))
-
-                ratio = min(pdf_w / width, pdf_h / height)
-                new_width = width * ratio
-                new_height = height * ratio
-                x_pos = (pdf_w - new_width) / 2
-                y_pos = (pdf_h - new_height) / 2
-
-                img_buffer = io.BytesIO()
-                if image.mode != 'RGB':
-                    image = image.convert('RGB')
-                image.save(img_buffer, format='JPEG', quality=quality)
-                img_buffer.seek(0)
-
-                reader = ImageReader(img_buffer)
-                c.drawImage(reader, x_pos, y_pos, width=new_width, height=new_height)
-
-                if preserve_metadata and 'exif' in metadata:
+        if output_ext == ".pdf":
+            if input_ext == ".pdf":
+                pdfium = _require_pdfium()
+                timestamps = cls._read_timestamps(input_str) if preserve_timestamps else None
+                same_file = Path(input_str).resolve() == Path(output_str).resolve()
+                with _PDFIUM_LOCK:
+                    pdf_doc = pdfium.PdfDocument(input_str)
                     try:
-                        exif = metadata['exif']
-                        if '0th' in exif:
-                            if piexif.ImageIFD.DocumentName in exif['0th']:
-                                doc_name = exif['0th'][piexif.ImageIFD.DocumentName]
-                                if isinstance(doc_name, bytes):
-                                    doc_name = doc_name.decode('utf-8', errors='replace')
-                                c.setTitle(doc_name)
+                        if same_file:
+                            buf = io.BytesIO()
+                            pdf_doc.save(buf)
+                            pdf_bytes: Optional[bytes] = buf.getvalue()
+                        else:
+                            pdf_doc.save(output_str)
+                            pdf_bytes = None
+                    finally:
+                        pdf_doc.close()
+                if pdf_bytes is not None:
+                    Path(output_str).write_bytes(pdf_bytes)
+                if preserve_timestamps and timestamps is not None:
+                    cls._apply_file_timestamps(output_str, timestamps)
+                return output_str
 
-                            if piexif.ImageIFD.Artist in exif['0th']:
-                                artist = exif['0th'][piexif.ImageIFD.Artist]
-                                if isinstance(artist, bytes):
-                                    artist = artist.decode('utf-8', errors='replace')
-                                c.setAuthor(artist)
-                    except Exception as e:
-                        print(f"Warning: Could not apply metadata to PDF: {e}")
+            jpeg_bytes, img_w, img_h, color_space, pdf_meta, timestamps = (
+                cls._prepare_pdf_jpeg_stream(
+                    input_str,
+                    quality,
+                    need_doc_exif=preserve_metadata,
+                    need_timestamps=preserve_timestamps,
+                )
+            )
+            pdf_w, pdf_h = _PAGE_SIZES["letter"]
+            x0, y0, x1, y1 = _compute_pdf_image_rect(img_w, img_h, pdf_w, pdf_h, "contain")
 
-                c.save()
+            out_path_obj = Path(output_str)
+            tmp_name: Optional[str] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=out_path_obj.parent, suffix=".tmp", delete=False
+                ) as tmp_fp:
+                    tmp_name = tmp_fp.name
+                    writer = _StreamingPdfWriter(tmp_fp)
+                    writer.add_page(
+                        pdf_w,
+                        pdf_h,
+                        x0,
+                        y0,
+                        x1 - x0,
+                        y1 - y0,
+                        img_w,
+                        img_h,
+                        color_space,
+                        jpeg_bytes,
+                    )
+                    writer.finalize(pdf_meta if (preserve_metadata and pdf_meta) else None)
+                os.replace(tmp_name, out_path_obj)
+                tmp_name = None
+            finally:
+                if tmp_name and os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
 
-                if preserve_timestamps and 'file_timestamps' in metadata:
-                    cls._apply_file_timestamps(output_path, metadata['file_timestamps'])
+            if preserve_timestamps and timestamps is not None:
+                cls._apply_file_timestamps(output_str, timestamps)
+            return output_str
 
-                return output_path
+        image, metadata = cls._load_image(input_str, dpi=dpi, parse_exif=False)
 
-        if input_ext == '.pdf' and output_ext != '.pdf':
-            pdf_document = fitz.open(input_path)
-            if len(pdf_document) == 0:
-                pdf_document.close()
-                raise ValueError(f"PDF file has no pages: {input_path}")
+        if not preserve_metadata or output_ext not in cls.EXIF_SUPPORTED_FORMATS:
+            image = _exif_transpose_safe(image, metadata)
 
-            first_page = pdf_document.load_page(0)
+        if not preserve_metadata:
+            _strip_metadata_from_image(image)
 
-            zoom_factor = 2.0
-            mat = fitz.Matrix(zoom_factor, zoom_factor)
-            pix = first_page.get_pixmap(matrix=mat, alpha=False)
-
-            img_data = pix.tobytes("png")
-            image = Image.open(io.BytesIO(img_data))
-
-            metadata = {'file_timestamps': {
-                'created': os.path.getctime(input_path),
-                'modified': os.path.getmtime(input_path),
-                'accessed': os.path.getatime(input_path)
-            }, 'pdf_info': {
-                'page_count': len(pdf_document),
-                'title': pdf_document.metadata.get('title', ''),
-                'author': pdf_document.metadata.get('author', '')
-            }}
-
-            pdf_document.close()
-        else:
-            image, metadata = cls._load_image(input_path)
-
-        if dpi:
-            image.info['dpi'] = dpi
-
-        save_options = {}
-        if output_ext in ['.jpg', '.jpeg', '.jfif']:
-            save_options['quality'] = quality
-            save_options['optimize'] = True
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
-        elif output_ext == '.png':
-            save_options['optimize'] = True
-        elif output_ext in ['.tiff', '.tif']:
-            save_options['compression'] = 'tiff_lzw'
-        elif output_ext == '.webp':
-            save_options['quality'] = quality
-            save_options['method'] = 6
-        elif output_ext == '.bmp':
-            pass
-        elif output_ext == '.avif':
-            save_options['quality'] = quality
-            save_options['lossless'] = False
-        elif output_ext in ['.heif', '.heic']:
-            save_options['quality'] = quality
-        elif output_ext == '.raw':
-            raise NotImplementedError("Conversion to RAW is not supported")
+        save_options: Dict[str, Any] = {}
+        if output_ext in _JPEG_EXTENSIONS:
+            image = _prepare_rgb(image)
+            save_options["quality"] = quality
+            save_options["optimize"] = True
+        elif output_ext == ".png":
+            save_options["compress_level"] = 6
+        elif output_ext in (".tiff", ".tif"):
+            save_options["compression"] = "tiff_lzw"
+        elif output_ext == ".webp":
+            save_options["quality"] = quality
+            save_options["method"] = 4
+        elif output_ext == ".bmp":
+            image = _prepare_rgb(image)
+        elif output_ext == ".avif" or output_ext in _HEIF_EXTENSIONS:
+            if image.mode not in ("L", "RGB", "RGBA"):
+                if image.mode in ("LA", "PA") or (
+                    image.mode == "P" and "transparency" in image.info
+                ):
+                    image = image.convert("RGBA")
+                else:
+                    image = _prepare_rgb(image)
+            save_options["quality"] = quality
 
         if preserve_metadata:
             image, metadata_options = cls._apply_metadata(image, metadata, output_ext)
             save_options.update(metadata_options)
 
-        ext_to_format = {
-            '.jpg': 'JPEG',
-            '.jpeg': 'JPEG',
-            '.jfif': 'JPEG',
-            '.png': 'PNG',
-            '.bmp': 'BMP',
-            '.tiff': 'TIFF',
-            '.tif': 'TIFF',
-            '.webp': 'WEBP',
-            '.avif': 'AVIF',
-            '.heif': 'HEIF',
-            '.heic': 'HEIF',
-        }
+        if dpi is not None and output_ext in _DPI_SUPPORTED_EXTENSIONS:
+            save_options["dpi"] = dpi
 
-        image_format = ext_to_format.get(output_ext, None)
+        _save_raster_image(image, output_str, output_ext, save_options)
 
-        if output_ext in ['.avif', '.heif', '.heic']:
-            try:
-                if image.mode != 'RGB':
-                    image = image.convert('RGB')
+        if preserve_timestamps and "file_timestamps" in metadata:
+            cls._apply_file_timestamps(output_str, metadata["file_timestamps"])
 
-                try:
-                    heif_image = pillow_heif.from_pillow(image)
-                    if output_ext == '.avif':
-                        heif_image.save(output_path, quality=save_options.get('quality', 95), codec='av1')
-                    else:
-                        heif_image.save(output_path, quality=save_options.get('quality', 95))
-                    return output_path
-                except (AttributeError, TypeError):
-                    pass
-
-                try:
-                    image.save(output_path, format=image_format, **save_options)
-                    return output_path
-                except (KeyError, ValueError, AttributeError):
-                    pass
-
-                raise RuntimeError("Could not find a compatible method to save HEIF/AVIF images")
-
-            except Exception as e:
-                raise RuntimeError(
-                    f"Error saving {output_ext} format: {e}. Make sure pillow_heif is installed correctly.")
-        else:
-            image.save(output_path, format=image_format, **save_options)
-
-        if preserve_timestamps and 'file_timestamps' in metadata:
-            cls._apply_file_timestamps(output_path, metadata['file_timestamps'])
-
-        return output_path
+        return output_str
 
     @classmethod
-    def batch_convert(cls, input_dir: Union[str, Path], output_dir: Union[str, Path],
-                      output_format: str = None, recursive: bool = False, quality: int = 95,
-                      preserve_metadata: bool = True, preserve_timestamps: bool = True,
-                      skip_existing: bool = True, workers: int = 1, stream: bool = False,
-                      progress_callback: Optional[Callable[[Path, Path, Optional[Exception]], None]] = None
-                      ) -> Union[List[str], Generator[str, None, List[str]]]:
+    def batch_convert(
+        cls,
+        input_dir: Union[str, Path],
+        output_dir: Union[str, Path],
+        output_format: Optional[str] = None,
+        recursive: bool = False,
+        quality: int = 95,
+        preserve_metadata: bool = True,
+        preserve_timestamps: bool = True,
+        skip_existing: bool = True,
+        workers: int = 1,
+        stream: bool = False,
+        progress_callback: Optional[Callable[[Path, Path, Optional[Exception]], None]] = None,
+    ) -> Union[List[str], Generator[str, None, None]]:
         """
         Convert multiple images in a directory to a specified format.
 
         Args:
             input_dir (Union[str, Path]): Input directory containing images.
             output_dir (Union[str, Path]): Output directory for converted images.
-            output_format (str, optional): Target format with dot (e.g., '.webp').
+            output_format (str, optional): Target format (e.g., '.webp' or 'webp').
                                           If None, preserves original format. Defaults to None.
             recursive (bool, optional): Whether to process subdirectories. Defaults to False.
             quality (int, optional): Quality setting for lossy formats (1-100). Defaults to 95.
             preserve_metadata (bool, optional): Whether to preserve image metadata. Defaults to True.
             preserve_timestamps (bool, optional): Whether to preserve file timestamps. Defaults to True.
-            skip_existing (bool, optional): Skip files that already exist in the output directory. Defaults to True.
-            workers (int, optional): Number of parallel worker processes. Defaults to 1 (sequential).
-            stream (bool, optional): If True, yields each converted file path as it finishes instead of returning a list.
+            skip_existing (bool, optional): Skip up-to-date existing files. Defaults to True.
+            workers (int, optional): Number of parallel worker threads. Defaults to 1 (sequential).
+            stream (bool, optional): If True, yields each converted file path as it finishes.
                                      Defaults to False.
-            progress_callback (Callable, optional): Called as progress_callback(input_path, output_path, error) after
-                                                    each attempt. Defaults to None.
+            progress_callback (Callable, optional): Called as progress_callback(input_path, output_path, error)
+                                                    after each attempt. Defaults to None.
 
         Returns:
-            List[str] | Generator[str, None, List[str]]: List of paths to all converted files or a generator if stream=True.
-
-        Raises:
-            FileNotFoundError: If the input directory does not exist.
-            ValueError: If the output format is not supported.
+            List[str] | Generator[str, None, None]: List of converted paths, or generator if stream=True.
         """
+        if workers < 1:
+            raise ValueError("workers must be >= 1")
+        if not (1 <= quality <= 100):
+            raise ValueError("quality must be between 1 and 100")
+
         input_dir = Path(input_dir)
         output_dir = Path(output_dir)
 
         if not input_dir.exists():
             raise FileNotFoundError(f"Input directory not found: {input_dir}")
 
-        if output_format and not cls.is_supported_format(f"dummy{output_format}"):
-            raise ValueError(f"Unsupported output format: {output_format}")
+        norm_format: Optional[str] = None
+        if output_format is not None:
+            norm_format = f".{output_format.lstrip('.').lower()}"
+            if norm_format == ".raw":
+                raise NotImplementedError("Conversion to RAW is not supported")
+            if norm_format in _HEIF_EXTENSIONS and not _ensure_heif_registered():
+                raise RuntimeError(
+                    "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+                )
+            if norm_format == ".avif" and not _has_avif_support():
+                raise RuntimeError(
+                    "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+                )
+            if not cls.is_supported_format(f"dummy{norm_format}"):
+                raise ValueError(f"Unsupported output format: {output_format}")
 
         output_dir.mkdir(parents=True, exist_ok=True)
+        in_resolved = input_dir.resolve()
+        out_resolved = output_dir.resolve()
+        skip_nested_out = (
+            recursive
+            and out_resolved != in_resolved
+            and out_resolved.is_relative_to(in_resolved)
+        )
 
         def iter_files() -> Iterable[Tuple[Path, Path]]:
-            globber = input_dir.rglob('*') if recursive else input_dir.glob('*')
-            for input_file in globber:
-                if not input_file.is_file():
-                    continue
-                if not cls.is_supported_format(str(input_file)):
-                    continue
-
-                rel_path = input_file.relative_to(input_dir)
-                output_file = (output_dir / rel_path.with_suffix(output_format)) if output_format else (output_dir / rel_path)
-                output_file.parent.mkdir(parents=True, exist_ok=True)
-
-                if skip_existing and output_file.exists():
-                    try:
-                        if os.path.getmtime(output_file) >= os.path.getmtime(input_file):
+            seen_outputs: Set[Path] = set()
+            stack: List[Path] = [input_dir]
+            while stack:
+                current_dir = stack.pop()
+                with os.scandir(current_dir) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            if recursive:
+                                if skip_nested_out and Path(entry.path).resolve() == out_resolved:
+                                    continue
+                                stack.append(Path(entry.path))
                             continue
-                    except OSError:
-                        continue
+                        if not entry.is_file():
+                            continue
+                        if not cls.is_supported_format(entry.name):
+                            continue
 
-                yield input_file, output_file
+                        input_file = Path(entry.path)
+                        rel_path = input_file.relative_to(input_dir)
+                        output_file = (
+                            output_dir / rel_path.with_suffix(norm_format)
+                            if norm_format
+                            else output_dir / rel_path
+                        )
 
-        def stream_sequential(files_iter: Iterable[Tuple[Path, Path]]) -> Generator[str, None, None]:
+                        out_key = output_file.resolve()
+                        if out_key in seen_outputs:
+                            print(
+                                f"Warning: Skipping {input_file} due to colliding output path {output_file}"
+                            )
+                            continue
+
+                        if skip_existing and output_file.exists():
+                            try:
+                                if os.path.getmtime(output_file) + 1e-3 >= entry.stat().st_mtime:
+                                    continue
+                            except OSError:
+                                continue
+
+                        seen_outputs.add(out_key)
+                        output_file.parent.mkdir(parents=True, exist_ok=True)
+                        yield input_file, output_file
+
+        def stream_sequential(
+            files_iter: Iterable[Tuple[Path, Path]]
+        ) -> Generator[str, None, None]:
             for input_file, output_file in files_iter:
                 try:
                     result = cls.convert(
@@ -526,7 +1293,7 @@ class ImageConvert:
                         output_file,
                         quality=quality,
                         preserve_metadata=preserve_metadata,
-                        preserve_timestamps=preserve_timestamps
+                        preserve_timestamps=preserve_timestamps,
                     )
                     if progress_callback:
                         progress_callback(input_file, output_file, None)
@@ -536,420 +1303,375 @@ class ImageConvert:
                     if progress_callback:
                         progress_callback(input_file, output_file, e)
 
-        def stream_parallel(files_list: List[Tuple[Path, Path]]) -> Generator[str, None, None]:
-            with ProcessPoolExecutor(max_workers=workers) as executor:
-                future_to_paths = {
-                    executor.submit(
-                        _convert_worker,
-                        (input_file, output_file, quality, preserve_metadata, preserve_timestamps)
-                    ): (input_file, output_file)
-                    for input_file, output_file in files_list
-                }
-                for future in as_completed(future_to_paths):
-                    input_file, output_file = future_to_paths[future]
-                    result_path, err = future.result()
-                    if err:
-                        print(f"Error converting {input_file}: {err}")
-                        if progress_callback:
-                            progress_callback(input_file, output_file, err)
-                        continue
-                    if result_path:
+        def stream_parallel(
+            files_iter: Iterable[Tuple[Path, Path]]
+        ) -> Generator[str, None, None]:
+            it = iter(files_iter)
+            max_pending = workers * 4
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                pending: Dict[Any, Tuple[Path, Path]] = {}
+                exhausted = False
+                while not exhausted or pending:
+                    while not exhausted and len(pending) < max_pending:
+                        try:
+                            input_file, output_file = next(it)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        future = executor.submit(
+                            cls.convert,
+                            input_file,
+                            output_file,
+                            quality=quality,
+                            preserve_metadata=preserve_metadata,
+                            preserve_timestamps=preserve_timestamps,
+                        )
+                        pending[future] = (input_file, output_file)
+                    if not pending:
+                        break
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        input_file, output_file = pending.pop(future)
+                        try:
+                            result_path = future.result()
+                        except Exception as err:
+                            print(f"Error converting {input_file}: {err}")
+                            if progress_callback:
+                                progress_callback(input_file, output_file, err)
+                            continue
                         if progress_callback:
                             progress_callback(input_file, output_file, None)
                         yield result_path
 
         files_iter = iter_files()
-
-        if stream:
-            if workers and workers > 1:
-                return stream_parallel(list(files_iter))
-            return stream_sequential(files_iter)
-
-        if workers and workers > 1:
-            return list(stream_parallel(list(files_iter)))
-        return list(stream_sequential(files_iter))
+        gen = stream_parallel(files_iter) if workers > 1 else stream_sequential(files_iter)
+        return gen if stream else list(gen)
 
     @classmethod
     def get_image_info(cls, image_path: Union[str, Path]) -> Dict[str, Any]:
         """
-        Extract detailed information from an image file.
+        Extract detailed information from an image or PDF file without full pixel decoding.
 
         Args:
             image_path (Union[str, Path]): Path to the image file.
 
         Returns:
-            Dict[str, Any]: Dictionary containing image information including:
-                - dimensions (width, height)
-                - format (image format)
-                - mode (color mode)
-                - timestamps (created, modified, accessed)
-                - EXIF data (if available)
-                - camera information (if available in EXIF)
-                - GPS data (if available in EXIF)
-                - other metadata
-
-        Raises:
-            FileNotFoundError: If the image file does not exist.
-            ValueError: If the file format is not supported.
-
-        Examples:
+            Dict[str, Any]: Dictionary containing dimensions, format, mode, timestamps,
+                            EXIF/camera/GPS data, RAW metadata, or PDF info.
         """
-        image_path = Path(image_path)
+        path_obj = Path(image_path)
+        if not path_obj.exists():
+            raise FileNotFoundError(f"Image file not found: {path_obj}")
 
-        if not image_path.exists():
-            raise FileNotFoundError(f"Image file not found: {image_path}")
+        ext = cls.get_extension(path_obj)
+        if ext == ".raw" and _get_rawpy() is None:
+            raise RuntimeError(
+                "RAW format requires 'rawpy'. Install with: pip install imageconvert[raw]"
+            )
+        if ext in _HEIF_EXTENSIONS and not _ensure_heif_registered():
+            raise RuntimeError(
+                "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+            )
+        if ext == ".avif" and not _has_avif_support():
+            raise RuntimeError(
+                "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+            )
+        if ext == ".pdf" and _get_pdfium() is None:
+            raise RuntimeError(
+                "PDF reading requires 'pypdfium2'. Install with: pip install pypdfium2"
+            )
+        if not cls.is_supported_format(path_obj):
+            raise ValueError(f"Unsupported image format: {path_obj.suffix}")
 
-        if not cls.is_supported_format(str(image_path)):
-            raise ValueError(f"Unsupported image format: {image_path.suffix}")
+        timestamps = cls._read_timestamps(path_obj)
 
-        if image_path.suffix.lower() == '.pdf':
+        if ext == ".pdf":
+            pdfium = _require_pdfium()
             try:
-                pdf_doc = fitz.open(str(image_path))
-                page_count = len(pdf_doc)
-
-                info = {
-                    'filename': image_path.name,
-                    'path': str(image_path),
-                    'format': 'PDF',
-                    'page_count': page_count,
-                    'timestamps': {
-                        'created': os.path.getctime(str(image_path)),
-                        'modified': os.path.getmtime(str(image_path)),
-                        'accessed': os.path.getatime(str(image_path))
-                    }
-                }
-
-                metadata = pdf_doc.metadata
-                if metadata:
-                    info['pdf_metadata'] = {
-                        'title': metadata.get('title', ''),
-                        'author': metadata.get('author', ''),
-                        'subject': metadata.get('subject', ''),
-                        'keywords': metadata.get('keywords', ''),
-                        'creator': metadata.get('creator', ''),
-                        'producer': metadata.get('producer', '')
-                    }
-
-                if page_count > 0:
-                    first_page = pdf_doc.load_page(0)
-                    rect = first_page.rect
-                    info['width'] = rect.width
-                    info['height'] = rect.height
-
-                pdf_doc.close()
+                with _PDFIUM_LOCK:
+                    pdf_doc = pdfium.PdfDocument(str(path_obj))
+                    try:
+                        page_count = len(pdf_doc)
+                        norm_meta = _normalize_pdf_metadata(pdf_doc.get_metadata_dict())
+                        info: Dict[str, Any] = {
+                            "filename": path_obj.name,
+                            "path": str(path_obj),
+                            "format": "PDF",
+                            "page_count": page_count,
+                            "timestamps": timestamps,
+                            "pdf_metadata": norm_meta,
+                            "pdf_info": {
+                                "page_count": page_count,
+                                "title": norm_meta["title"],
+                                "author": norm_meta["author"],
+                                "subject": norm_meta["subject"],
+                                "keywords": norm_meta["keywords"],
+                            },
+                        }
+                        if page_count > 0:
+                            width, height = pdf_doc.get_page_size(0)
+                            info["width"] = width
+                            info["height"] = height
+                    finally:
+                        pdf_doc.close()
                 return info
             except Exception as e:
                 raise ValueError(f"Error reading PDF file: {e}")
 
-        image, metadata = cls._load_image(image_path)
+        if ext == ".raw":
+            rawpy = _require_rawpy()
+            with rawpy.imread(str(path_obj)) as raw:
+                width = getattr(raw.sizes, "width", None)
+                height = getattr(raw.sizes, "height", None)
+                raw_metadata = getattr(raw, "metadata", None)
+            info = {
+                "filename": path_obj.name,
+                "path": str(path_obj),
+                "width": width,
+                "height": height,
+                "format": "RAW",
+                "mode": "RGB",
+                "timestamps": timestamps,
+            }
+            if raw_metadata is not None:
+                info["raw_metadata"] = raw_metadata
+            return info
 
-        info = {
-            'filename': image_path.name,
-            'path': str(image_path),
-            'width': image.width,
-            'height': image.height,
-            'format': image.format,
-            'mode': image.mode,
-            'timestamps': metadata.get('file_timestamps', {})
-        }
+        with Image.open(str(path_obj)) as image:
+            info = {
+                "filename": path_obj.name,
+                "path": str(path_obj),
+                "width": image.width,
+                "height": image.height,
+                "format": image.format,
+                "mode": image.mode,
+                "timestamps": timestamps,
+            }
+            _, exif_dict = _read_exif_from_image(image, parse_exif=True)
+            extra_info = dict(image.info)
 
-        if 'exif' in metadata:
-            exif_data = metadata['exif']
+        if exif_dict:
+            camera, gps_info = _extract_camera_and_gps(exif_dict)
+            if camera:
+                info["camera"] = camera
+            if gps_info:
+                info["gps"] = gps_info
+            info["exif_raw"] = exif_dict
 
-            if '0th' in exif_data and piexif.ImageIFD.Make in exif_data['0th']:
-                make = exif_data['0th'][piexif.ImageIFD.Make]
-                model = exif_data['0th'].get(piexif.ImageIFD.Model, b'')
-
-                if isinstance(make, bytes):
-                    make = make.decode('utf-8', errors='replace').strip('\x00')
-                if isinstance(model, bytes):
-                    model = model.decode('utf-8', errors='replace').strip('\x00')
-
-                info['camera'] = {
-                    'make': make,
-                    'model': model
-                }
-
-                if 'Exif' in exif_data:
-                    exif = exif_data['Exif']
-                    exposure_settings = {}
-
-                    if piexif.ExifIFD.ExposureTime in exif:
-                        num, den = exif[piexif.ExifIFD.ExposureTime]
-                        exposure_settings['exposure_time'] = f"{num}/{den}s"
-
-                    if piexif.ExifIFD.FNumber in exif:
-                        num, den = exif[piexif.ExifIFD.FNumber]
-                        exposure_settings['f_number'] = f"f/{num / den:.1f}"
-
-                    if piexif.ExifIFD.ISOSpeedRatings in exif:
-                        exposure_settings['iso'] = exif[piexif.ExifIFD.ISOSpeedRatings]
-
-                    if exposure_settings:
-                        info['camera']['exposure'] = exposure_settings
-
-            if 'GPS' in exif_data and exif_data['GPS']:
-                gps_data = exif_data['GPS']
-                gps_info = {}
-
-                if (piexif.GPSIFD.GPSLatitudeRef in gps_data and
-                        piexif.GPSIFD.GPSLatitude in gps_data):
-                    lat_ref = gps_data[piexif.GPSIFD.GPSLatitudeRef]
-                    lat = gps_data[piexif.GPSIFD.GPSLatitude]
-
-                    if isinstance(lat_ref, bytes):
-                        lat_ref = lat_ref.decode('ascii')
-
-                    if len(lat) == 3:
-                        lat_value = lat[0][0] / lat[0][1] + lat[1][0] / (lat[1][1] * 60) + lat[2][0] / (
-                                lat[2][1] * 3600)
-                        if lat_ref == 'S':
-                            lat_value = -lat_value
-                        gps_info['latitude'] = lat_value
-
-                if (piexif.GPSIFD.GPSLongitudeRef in gps_data and
-                        piexif.GPSIFD.GPSLongitude in gps_data):
-                    lon_ref = gps_data[piexif.GPSIFD.GPSLongitudeRef]
-                    lon = gps_data[piexif.GPSIFD.GPSLongitude]
-
-                    if isinstance(lon_ref, bytes):
-                        lon_ref = lon_ref.decode('ascii')
-
-                    if len(lon) == 3:
-                        lon_value = lon[0][0] / lon[0][1] + lon[1][0] / (lon[1][1] * 60) + lon[2][0] / (
-                                lon[2][1] * 3600)
-                        if lon_ref == 'W':
-                            lon_value = -lon_value
-                        gps_info['longitude'] = lon_value
-
-                if piexif.GPSIFD.GPSAltitude in gps_data:
-                    alt = gps_data[piexif.GPSIFD.GPSAltitude]
-                    alt_ref = gps_data.get(piexif.GPSIFD.GPSAltitudeRef, 0)
-
-                    alt_value = alt[0] / alt[1]
-                    if alt_ref == 1:
-                        alt_value = -alt_value
-                    gps_info['altitude'] = alt_value
-
-                if gps_info:
-                    info['gps'] = gps_info
-
-            info['exif_raw'] = metadata['exif']
-
-        if 'raw_metadata' in metadata:
-            info['raw_metadata'] = metadata['raw_metadata']
-
-        if 'pdf_info' in metadata:
-            info['pdf_info'] = metadata['pdf_info']
-
-        for key, value in metadata.items():
-            if key not in ['exif', 'file_timestamps', 'raw_metadata', 'pdf_info'] and isinstance(value,
-                                                                                                 (str, int, float)):
+        for key, value in extra_info.items():
+            if key not in _METADATA_EXCLUDE_KEYS and isinstance(value, (str, int, float)):
                 info[key] = value
 
         return info
 
     @classmethod
-    def pdf_to_images(cls,
-                      pdf_path: Union[str, Path],
-                      output_dir: Union[str, Path],
-                      format: str = '.jpg',
-                      quality: int = 95,
-                      dpi: int = 300,
-                      pages: Union[List[int], None] = None) -> List[str]:
+    def pdf_to_images(
+        cls,
+        pdf_path: Union[str, Path],
+        output_dir: Union[str, Path],
+        format: str = ".jpg",
+        quality: int = 95,
+        dpi: int = 300,
+        pages: Union[List[int], None] = None,
+    ) -> List[str]:
         """
-        Convert a PDF file to a series of images, one per page.
-
-        This method converts each page of a PDF into a separate image file in the specified format.
-        It first renders pages as PNG and then converts to the target format if different from PNG.
-
-        Parameters:
-            pdf_path (str or Path): Path to the PDF file to be converted
-            output_dir (str or Path): Directory where output images will be saved
-            format (str): Output image format (e.g., '.jpg', '.png', '.tiff'), default is '.jpg'
-            quality (int): Image quality (1-100) for formats that support quality settings, default is 95
-            dpi (int): Resolution of output images in dots per inch, default is 300
-            pages (List[int] or None): List of specific page indices to convert (zero-based);
-                                      if None, converts all pages
-
-        Returns:
-            List[str]: A list of paths to the generated image files
-
-        Raises:
-            FileNotFoundError: If the specified PDF file does not exist
-            ValueError: If the PDF has no pages or if no valid pages are specified to process
-
-        Notes:
-            - The method creates a temporary directory during processing that is automatically cleaned up afterward.
-            - For PNG output, the method directly uses the rendered images; for other formats,
-              it delegates to the class's convert() method.
-            - The resolution is controlled by the dpi parameter, which affects the size and quality of the output images.
-            - Page indexing is zero-based (the first page is index 0).
+        Convert a PDF file directly in memory to a series of images, one per page.
         """
-        from pathlib import Path
-        import shutil
+        if not (1 <= quality <= 100):
+            raise ValueError("quality must be between 1 and 100")
 
-        pdf_path = Path(pdf_path)
-        output_dir = Path(output_dir)
-        if not pdf_path.exists():
-            raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+        pdf_obj = Path(pdf_path)
+        out_dir = Path(output_dir)
+        if not pdf_obj.exists():
+            raise FileNotFoundError(f"PDF file not found: {pdf_obj}")
 
-        if not format.startswith('.'):
-            format = f'.{format}'
+        fmt = format.lower()
+        if not fmt.startswith("."):
+            fmt = f".{fmt}"
+        if fmt == ".raw":
+            raise NotImplementedError("Conversion to RAW is not supported")
+        if fmt == ".pdf":
+            raise ValueError("Output format for pdf_to_images must be an image format, not '.pdf'")
+        if fmt in _HEIF_EXTENSIONS and not _ensure_heif_registered():
+            raise RuntimeError(
+                "HEIF/HEIC format requires 'pillow-heif'. Install with: pip install pillow-heif"
+            )
+        if fmt == ".avif" and not _has_avif_support():
+            raise RuntimeError(
+                "AVIF format requires Pillow>=11.3.0 with libavif or 'pillow-heif'."
+            )
+        if not cls.is_supported_format(f"dummy{fmt}"):
+            raise ValueError(f"Unsupported output format: {format}")
 
-        output_dir.mkdir(parents=True, exist_ok=True)
-        tmp_dir = output_dir / "__pdf_tmp"
-        tmp_dir.mkdir(exist_ok=True)
+        pdfium = _require_pdfium()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        scale = dpi / 72.0
 
-        zoom = dpi / 72.0
-        doc = fitz.open(str(pdf_path))
-        total = len(doc)
-        if total == 0:
-            doc.close()
-            raise ValueError(f"PDF has no pages: {pdf_path}")
+        save_options: Dict[str, Any] = {}
+        if fmt in _DPI_SUPPORTED_EXTENSIONS:
+            save_options["dpi"] = (dpi, dpi)
+        if fmt in _JPEG_EXTENSIONS:
+            save_options["quality"] = quality
+            save_options["optimize"] = True
+        elif fmt == ".png":
+            save_options["compress_level"] = 6
+        elif fmt in (".tiff", ".tif"):
+            save_options["compression"] = "tiff_lzw"
+        elif fmt == ".webp":
+            save_options["quality"] = quality
+            save_options["method"] = 4
+        elif fmt == ".avif" or fmt in _HEIF_EXTENSIONS:
+            save_options["quality"] = quality
 
-        pages_to_process = range(total) if pages is None else [p for p in pages if 0 <= p < total]
-        if not pages_to_process:
-            doc.close()
-            raise ValueError(f"No valid pages to process: {pages}")
+        with _PDFIUM_LOCK:
+            pdf_doc = pdfium.PdfDocument(str(pdf_obj))
+            try:
+                total = len(pdf_doc)
+                if total == 0:
+                    raise ValueError(f"PDF has no pages: {pdf_obj}")
 
-        output_files: List[str] = []
-        for p in pages_to_process:
-            page = doc.load_page(p)
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-
-            tmp_png = tmp_dir / f"page_{p}.png"
-            pix.save(str(tmp_png))
-
-            final_out = output_dir / f"page_{p}{format}"
-            if format == '.png':
-                tmp_png.replace(final_out)
-            else:
-                cls.convert(
-                    str(tmp_png),
-                    str(final_out),
-                    quality=quality,
-                    preserve_metadata=False,
-                    preserve_timestamps=False
+                pages_to_process = (
+                    list(range(total)) if pages is None else [p for p in pages if 0 <= p < total]
                 )
-            output_files.append(str(final_out))
+                if not pages_to_process:
+                    raise ValueError(f"No valid pages to process: {pages}")
 
-        doc.close()
-        shutil.rmtree(tmp_dir)
-        return output_files
+                if len(pages_to_process) == 1:
+                    p = pages_to_process[0]
+                    page = pdf_doc[p]
+                    try:
+                        image = _render_pdfium_page(page, scale)
+                    finally:
+                        page.close()
+                    final_out = out_dir / f"page_{p}{fmt}"
+                    _save_raster_image(image, str(final_out), fmt, dict(save_options))
+                    return [str(final_out)]
+
+                max_workers = min(len(pages_to_process), os.cpu_count() or 4)
+                max_pending = max_workers * 2
+                results_by_idx: Dict[int, str] = {}
+
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    pending: Dict[Any, Tuple[int, str]] = {}
+                    for idx, p in enumerate(pages_to_process):
+                        page = pdf_doc[p]
+                        try:
+                            image = _render_pdfium_page(page, scale)
+                        finally:
+                            page.close()
+                        final_out = str(out_dir / f"page_{p}{fmt}")
+                        future = executor.submit(
+                            _save_raster_image, image, final_out, fmt, dict(save_options)
+                        )
+                        pending[future] = (idx, final_out)
+
+                        while len(pending) >= max_pending:
+                            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                            for fut in done:
+                                done_idx, done_path = pending.pop(fut)
+                                fut.result()
+                                results_by_idx[done_idx] = done_path
+
+                    while pending:
+                        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            done_idx, done_path = pending.pop(fut)
+                            fut.result()
+                            results_by_idx[done_idx] = done_path
+
+                return [results_by_idx[i] for i in range(len(pages_to_process))]
+            finally:
+                pdf_doc.close()
 
     @classmethod
-    def images_to_pdf(cls, image_paths: List[Union[str, Path]], output_pdf: Union[str, Path],
-                      page_size: str = 'A4', fit_method: str = 'contain',
-                      quality: int = 95, metadata: Dict[str, str] = None) -> str:
+    def images_to_pdf(
+        cls,
+        image_paths: List[Union[str, Path]],
+        output_pdf: Union[str, Path],
+        page_size: str = "A4",
+        fit_method: str = "contain",
+        quality: int = 95,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> str:
         """
-        Convert multiple images to a single PDF file, with one image per page.
-
-        Args:
-            image_paths (List[Union[str, Path]]): List of paths to image files.
-            output_pdf (Union[str, Path]): Path for the output PDF file.
-            page_size (str, optional): Page size ('A4', 'letter', etc.). Defaults to 'A4'.
-            fit_method (str, optional): How to fit images to pages - 'contain' (preserve aspect ratio),
-                                       'cover' (fill page), 'stretch' (distort to fill). Defaults to 'contain'.
-            quality (int, optional): JPEG compression quality for images in PDF (1-100). Defaults to 95.
-            metadata (Dict[str, str], optional): PDF metadata such as title, author, etc. Defaults to None.
-
-        Returns:
-            str: Path to the created PDF file.
-
-        Raises:
-            FileNotFoundError: If any image file does not exist.
-            ValueError: If no valid images are provided.
+        Convert multiple images to a single PDF file using a pure-Python streaming PDF 1.4 writer.
         """
         if not image_paths:
             raise ValueError("No images provided")
+        if not (1 <= quality <= 100):
+            raise ValueError("quality must be between 1 and 100")
 
-        image_paths = [Path(p) for p in image_paths]
-        output_pdf = Path(output_pdf)
+        fit_method_norm = fit_method.lower()
+        if fit_method_norm not in ("contain", "cover", "stretch"):
+            raise ValueError(
+                f"Unsupported fit_method: {fit_method!r}. Expected 'contain', 'cover', or 'stretch'."
+            )
 
-        missing_files = [str(p) for p in image_paths if not p.exists()]
+        paths = [Path(p) for p in image_paths]
+        output_path = Path(output_pdf)
+
+        missing_files = [str(p) for p in paths if not p.exists()]
         if missing_files:
             raise FileNotFoundError(f"Image files not found: {', '.join(missing_files)}")
 
-        valid_images = [p for p in image_paths if cls.is_supported_format(str(p))]
+        valid_images = [p for p in paths if cls.is_supported_format(p)]
         if not valid_images:
             raise ValueError("No valid image formats found in the provided list")
 
-        page_sizes = {
-            'a4': (595, 842),
-            'letter': (612, 792),
-            'legal': (612, 1008),
-            'a3': (842, 1191),
-            'a5': (420, 595),
-        }
-        page_width, page_height = page_sizes.get(page_size.lower(), page_sizes['a4'])
+        page_width, page_height = _PAGE_SIZES.get(page_size.lower(), _PAGE_SIZES["a4"])
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        c = canvas.Canvas(str(output_pdf), pagesize=(page_width, page_height))
+        pages_added = 0
+        tmp_name: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=output_path.parent, suffix=".tmp", delete=False
+            ) as tmp_fp:
+                tmp_name = tmp_fp.name
+                writer = _StreamingPdfWriter(tmp_fp)
 
-        if metadata:
-            if 'title' in metadata:
-                c.setTitle(metadata['title'])
-            if 'author' in metadata:
-                c.setAuthor(metadata['author'])
-            if 'subject' in metadata:
-                c.setSubject(metadata['subject'])
-            if 'keywords' in metadata:
-                c.setKeywords(metadata['keywords'])
-            if 'creator' in metadata:
-                c.setCreator(metadata['creator'])
+                for img_path in valid_images:
+                    try:
+                        jpeg_bytes, img_w, img_h, color_space, _, _ = (
+                            cls._prepare_pdf_jpeg_stream(
+                                img_path,
+                                quality,
+                                need_doc_exif=False,
+                                need_timestamps=False,
+                            )
+                        )
+                        x0, y0, x1, y1 = _compute_pdf_image_rect(
+                            img_w, img_h, page_width, page_height, fit_method_norm
+                        )
+                        writer.add_page(
+                            page_width,
+                            page_height,
+                            x0,
+                            y0,
+                            x1 - x0,
+                            y1 - y0,
+                            img_w,
+                            img_h,
+                            color_space,
+                            jpeg_bytes,
+                        )
+                        pages_added += 1
+                    except Exception as e:
+                        print(f"Error processing image {img_path}: {e}")
+                        continue
 
-        for img_path in valid_images:
-            try:
-                img, img_metadata = cls._load_image(img_path)
-                img_width, img_height = img.size
+                if pages_added == 0:
+                    raise ValueError("No images could be processed into PDF")
 
-                if fit_method == 'contain':
-                    scale = min(page_width / img_width, page_height / img_height)
-                elif fit_method == 'cover':
-                    scale = max(page_width / img_width, page_height / img_height)
-                elif fit_method == 'stretch':
-                    scale = None
-                else:
-                    scale = min(page_width / img_width, page_height / img_height)
+                writer.finalize(metadata)
 
-                if fit_method == 'stretch' or scale is None:
-                    new_width, new_height = page_width, page_height
-                    x_pos, y_pos = 0, 0
-                else:
-                    new_width = img_width * scale
-                    new_height = img_height * scale
-                    x_pos = (page_width - new_width) / 2
-                    y_pos = (page_height - new_height) / 2
+            os.replace(tmp_name, output_path)
+            tmp_name = None
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
-                img_buffer = io.BytesIO()
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
-                img.save(img_buffer, format='JPEG', quality=quality)
-                img_buffer.seek(0)
-
-                reader = ImageReader(img_buffer)
-                c.drawImage(reader, x_pos, y_pos, width=new_width, height=new_height)
-
-                c.showPage()
-            except Exception as e:
-                print(f"Error processing image {img_path}: {e}")
-                continue
-
-        c.save()
-        return str(output_pdf)
-
-
-def _convert_worker(args: Tuple[Path, Path, int, bool, bool]) -> Tuple[Optional[str], Optional[Exception]]:
-    input_file, output_file, quality, preserve_metadata, preserve_timestamps = args
-    try:
-        result = ImageConvert.convert(
-            input_file,
-            output_file,
-            quality=quality,
-            preserve_metadata=preserve_metadata,
-            preserve_timestamps=preserve_timestamps
-        )
-        return result, None
-    except Exception as exc:
-        return None, exc
+        return str(output_path)
